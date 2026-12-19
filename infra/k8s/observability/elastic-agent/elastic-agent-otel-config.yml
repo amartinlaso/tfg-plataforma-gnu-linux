@@ -1,0 +1,256 @@
+# L’agent recull logs CRI dels pods, llegeix nexus.log i request.log del host
+# i rep logs, mètriques i traces de l’API per OTLP.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  file_storage:
+    directory: /var/lib/elastic-agent/otel
+    create_directory: true
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 4194304
+  # Els receptors filelog reprenen la lectura al checkpoint. El primer cop comencen al final del fitxer.
+  filelog/krakend:
+    include:
+      - /var/log/pods/tfg-app_krakend-*/krakend/*.log
+    include_file_path: true
+    start_at: end
+    storage: file_storage
+    max_log_size: 256KiB
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    operators:
+      - type: container
+        id: container-parser
+
+  filelog/sqlserver:
+    include:
+      - /var/log/pods/tfg-data_sqlserver-*/sqlserver/*.log
+    include_file_path: true
+    start_at: end
+    storage: file_storage
+    max_log_size: 256KiB
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    operators:
+      - type: container
+        id: container-parser
+
+  filelog/redis:
+    include:
+      - /var/log/pods/tfg-data_redis-*/redis/*.log
+    include_file_path: true
+    start_at: end
+    storage: file_storage
+    max_log_size: 256KiB
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    operators:
+      - type: container
+        id: container-parser
+
+  filelog/rabbitmq:
+    include:
+      - /var/log/pods/tfg-data_rabbitmq-*/rabbitmq/*.log
+    include_file_path: true
+    start_at: end
+    storage: file_storage
+    max_log_size: 256KiB
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    operators:
+      - type: container
+        id: container-parser
+
+  filelog/elasticsearch:
+    include:
+      - /var/log/pods/tfg-observability_elasticsearch-*/elasticsearch/*.log
+    include_file_path: true
+    start_at: end
+    storage: file_storage
+    max_log_size: 256KiB
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    operators:
+      - type: container
+        id: container-parser
+
+  filelog/kibana:
+    include:
+      - /var/log/pods/tfg-observability_kibana-*/kibana/*.log
+    include_file_path: true
+    start_at: end
+    storage: file_storage
+    max_log_size: 256KiB
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    operators:
+      - type: container
+        id: container-parser
+
+  filelog/nexus:
+    include:
+      - /var/log/nexus/nexus.log
+      - /var/log/nexus/request.log
+    include_file_path: true
+    start_at: end
+    storage: file_storage
+    max_log_size: 256KiB
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+  batch:
+    timeout: 1s
+    send_batch_size: 256
+    send_batch_max_size: 512
+  batch/metrics:
+    timeout: 1s
+    send_batch_size: 256
+    # El valor 0 evita partir un lot de mètriques pel nombre d’elements i redueix els conflictes d’indexació.
+    send_batch_max_size: 0
+  resource/namespace:
+    attributes:
+      - key: data_stream.namespace
+        value: tfg
+        action: upsert
+  resource/krakend:
+    attributes:
+      - key: service.name
+        value: tfg-krakend
+        action: upsert
+      - key: k8s.node.name
+        value: ${env:NODE_NAME}
+        action: upsert
+  resource/sqlserver:
+    attributes:
+      - key: service.name
+        value: tfg-sqlserver
+        action: upsert
+      - key: k8s.node.name
+        value: ${env:NODE_NAME}
+        action: upsert
+  resource/redis:
+    attributes:
+      - key: service.name
+        value: tfg-redis
+        action: upsert
+      - key: k8s.node.name
+        value: ${env:NODE_NAME}
+        action: upsert
+  resource/rabbitmq:
+    attributes:
+      - key: service.name
+        value: tfg-rabbitmq
+        action: upsert
+      - key: k8s.node.name
+        value: ${env:NODE_NAME}
+        action: upsert
+  resource/elasticsearch:
+    attributes:
+      - key: service.name
+        value: tfg-elasticsearch
+        action: upsert
+      - key: k8s.node.name
+        value: ${env:NODE_NAME}
+        action: upsert
+  resource/kibana:
+    attributes:
+      - key: service.name
+        value: tfg-kibana
+        action: upsert
+      - key: k8s.node.name
+        value: ${env:NODE_NAME}
+        action: upsert
+  resource/nexus:
+    attributes:
+      - key: service.name
+        value: tfg-nexus
+        action: upsert
+      - key: host.name
+        value: ${env:NODE_NAME}
+        action: upsert
+  elasticapm: {}
+
+connectors:
+  elasticapm: {}
+
+exporters:
+  elasticsearch/otel:
+    endpoints:
+      - http://elasticsearch.tfg-observability.svc.cluster.local:9200
+    mapping:
+      mode: otel
+    sending_queue:
+      enabled: true
+      queue_size: 128
+      num_consumers: 2
+    retry:
+      enabled: true
+      max_elapsed_time: 30s
+
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    logs:
+      level: info
+  pipelines:
+    logs/krakend:
+      receivers: [filelog/krakend]
+      processors: [memory_limiter, resource/namespace, resource/krakend, batch]
+      exporters: [elasticsearch/otel]
+    logs/sqlserver:
+      receivers: [filelog/sqlserver]
+      processors: [memory_limiter, resource/namespace, resource/sqlserver, batch]
+      exporters: [elasticsearch/otel]
+    logs/redis:
+      receivers: [filelog/redis]
+      processors: [memory_limiter, resource/namespace, resource/redis, batch]
+      exporters: [elasticsearch/otel]
+    logs/rabbitmq:
+      receivers: [filelog/rabbitmq]
+      processors: [memory_limiter, resource/namespace, resource/rabbitmq, batch]
+      exporters: [elasticsearch/otel]
+    logs/elasticsearch:
+      receivers: [filelog/elasticsearch]
+      processors: [memory_limiter, resource/namespace, resource/elasticsearch, batch]
+      exporters: [elasticsearch/otel]
+    logs/kibana:
+      receivers: [filelog/kibana]
+      processors: [memory_limiter, resource/namespace, resource/kibana, batch]
+      exporters: [elasticsearch/otel]
+    logs/nexus:
+      receivers: [filelog/nexus]
+      processors: [memory_limiter, resource/namespace, resource/nexus, batch]
+      exporters: [elasticsearch/otel]
+    logs/otlp:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/namespace, batch]
+      exporters: [elasticapm, elasticsearch/otel]
+    metrics/otlp:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/namespace, batch/metrics]
+      exporters: [elasticsearch/otel]
+    traces/otlp:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/namespace, batch, elasticapm]
+      exporters: [elasticapm, elasticsearch/otel]
+    metrics/apm:
+      receivers: [elasticapm]
+      processors: [memory_limiter, resource/namespace]
+      exporters: [elasticsearch/otel]

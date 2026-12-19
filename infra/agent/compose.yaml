@@ -1,0 +1,40 @@
+name: tfg-ci
+
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: dockerfile
+      args:
+        AGENT_UID: "${TFG_AGENT_UID:?Falta TFG_AGENT_UID}"
+    image: tfg-agent:5.282.0-bootstrap
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: 2g
+    environment:
+      AZP_URL: "${AZP_URL:?Falta AZP_URL}"
+      AZP_POOL: "TFG-Linux"
+      AZP_AGENT_NAME: "tfg-linux-01"
+      AZP_TOKEN_FILE: "/run/secrets/azp-token"
+      KUBECONFIG: "/run/secrets/k3s-kubeconfig"
+    volumes:
+      - type: bind
+        source: /home/tfgadmin/.config/tfg/secrets/azp-token
+        target: /run/secrets/azp-token
+        read_only: true
+      - agent-work:/azp/_work
+      # Les pipelines construeixen imatges amb el motor Docker de la VM.
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+      - type: bind
+        source: /home/tfgadmin/.config/tfg/secrets/k3s-agent/kubeconfig
+        target: /run/secrets/k3s-kubeconfig
+        read_only: true
+    # El GID del socket dona accés al motor Docker a l’usuari del contenidor.
+    group_add:
+      - "${TFG_DOCKER_GID:?Falta TFG_DOCKER_GID}"
+
+volumes:
+  agent-work:

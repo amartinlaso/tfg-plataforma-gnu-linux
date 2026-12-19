@@ -1,0 +1,123 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: components-deployer
+  namespace: tfg-app
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["krakend"]
+    verbs: ["get", "patch", "update"]
+
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: ["krakend"]
+    verbs: ["get", "patch", "update"]
+
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create"]
+
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create"]
+
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: components-deployer
+  namespace: tfg-app
+subjects:
+- kind: User
+  name: tfg-api-deployer
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: components-deployer
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: components-deployer
+  namespace: tfg-data
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list", "watch"]
+
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+
+  # La pipeline només podrà actualitzar aquests Secrets, creats per l’operador.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sqlserver-credentials", "rabbitmq-credentials"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: components-deployer
+  namespace: tfg-data
+subjects:
+- kind: User
+  name: tfg-api-deployer
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: components-deployer
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: components-deployer
+  namespace: tfg-observability
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list", "watch"]
+
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: components-deployer
+  namespace: tfg-observability
+subjects:
+- kind: User
+  name: tfg-api-deployer
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: components-deployer
+  apiGroup: rbac.authorization.k8s.io

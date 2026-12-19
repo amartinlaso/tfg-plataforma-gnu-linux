@@ -1,0 +1,176 @@
+trigger: none
+pr: none
+
+parameters:
+  - name: tots
+    displayName: Tots els components
+    type: boolean
+    default: false
+  - name: sqlserver
+    displayName: SQL Server
+    type: boolean
+    default: false
+  - name: redis
+    displayName: Redis
+    type: boolean
+    default: false
+  - name: redisinsight
+    displayName: Redis Insight
+    type: boolean
+    default: false
+  - name: rabbitmq
+    displayName: RabbitMQ
+    type: boolean
+    default: false
+  - name: observability
+    displayName: Elasticsearch, Kibana i Elastic Agent
+    type: boolean
+    default: false
+  - name: krakend
+    displayName: KrakenD
+    type: boolean
+    default: false
+
+pool:
+  name: TFG-Linux
+  demands:
+    - Agent.Name -equals tfg-linux-01
+
+stages:
+  - stage: DesplegarComponents
+    displayName: Desplegar components Kubernetes
+    lockBehavior: sequential
+    variables:
+      - ${{ if or(eq(parameters.tots, true), eq(parameters.sqlserver, true), eq(parameters.rabbitmq, true)) }}:
+        - group: tfg-components-lab
+    jobs:
+      - deployment: DesplegarComponents
+        displayName: Aplicar configuració i comprovar disponibilitat
+        environment: tfg-api-lab
+        timeoutInMinutes: 60
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  clean: true
+                  persistCredentials: false
+                - bash: |
+                    set -euo pipefail
+                    if [[ "$SELECTION" != *True* && "$SELECTION" != *true* ]]; then
+                      echo 'Cal seleccionar almenys un component.' >&2
+                      exit 1
+                    fi
+                    echo "Commit: $BUILD_SOURCEVERSION"
+                  displayName: Comprovar la selecció
+                  env:
+                    SELECTION: "${{ parameters.tots }} ${{ parameters.sqlserver }} ${{ parameters.redis }} ${{ parameters.rabbitmq }} ${{ parameters.observability }} ${{ parameters.redisinsight }} ${{ parameters.krakend }}"
+                - ${{ if or(eq(parameters.tots, true), eq(parameters.sqlserver, true)) }}:
+                  - bash: |
+                      set +x
+                      set -euo pipefail
+
+                      if [[ -z "$MSSQL_SA_PASSWORD" || "$MSSQL_SA_PASSWORD" == '$('* ]]; then
+                        echo 'ERROR: falta la variable secreta MSSQL_SA_PASSWORD a Library.' >&2
+                        exit 1
+                      fi
+
+                      umask 077
+                      TEMP_DIR=$(mktemp -d "$AGENT_TEMPDIRECTORY/components-secret.XXXXXX")
+                      trap 'rm -rf -- "$TEMP_DIR"' EXIT
+                      # Identitat pública local: evita llegir el Secret abans del patch.
+                      jq -n '{apiVersion: "v1", kind: "Secret", metadata: {name: "sqlserver-credentials", namespace: "tfg-data"}}' \
+                        > "$TEMP_DIR/secret-identity.json"
+                      # Les credencials només circulen per stdin, sense arguments ni fitxers privats.
+                      if ! jq -n '{stringData: {MSSQL_SA_PASSWORD: env.MSSQL_SA_PASSWORD}}' | \
+                        kubectl patch -f "$TEMP_DIR/secret-identity.json" -n tfg-data \
+                          --type=merge --patch-file=/dev/stdin -o name \
+                          >/dev/null 2>"$TEMP_DIR/secret-error"; then
+                        echo 'ERROR: no s’ha pogut actualitzar el Secret; revisar existència i RBAC.' >&2
+                        exit 1
+                      fi
+                    displayName: Actualitzar el Secret de SQL Server
+                    env:
+                      MSSQL_SA_PASSWORD: $(MSSQL_SA_PASSWORD)
+                  - bash: |
+                      set -euo pipefail
+                      kubectl apply --dry-run=server -k infra/k8s/sqlserver > /dev/null
+                      kubectl apply -k infra/k8s/sqlserver
+                      kubectl rollout status statefulset/sqlserver -n tfg-data --timeout=300s
+                      kubectl get pods,services,pvc -n tfg-data
+                    displayName: Desplegar SQL Server
+                - ${{ if or(eq(parameters.tots, true), eq(parameters.redis, true)) }}:
+                  - bash: |
+                      set -euo pipefail
+                      kubectl apply --dry-run=server -k infra/k8s/redis > /dev/null
+                      kubectl apply -k infra/k8s/redis
+                      kubectl rollout status deployment/redis -n tfg-data --timeout=180s
+                      kubectl get pods,services,pvc -n tfg-data
+                    displayName: Desplegar Redis
+                - ${{ if or(eq(parameters.tots, true), eq(parameters.rabbitmq, true)) }}:
+                  - bash: |
+                      set +x
+                      set -euo pipefail
+
+                      for VARIABLE in RABBITMQ_DEFAULT_USER RABBITMQ_DEFAULT_PASS RABBITMQ_ERLANG_COOKIE; do
+                        if [[ -z "${!VARIABLE}" || "${!VARIABLE}" == '$('* ]]; then
+                          echo "ERROR: falta la variable secreta $VARIABLE a Library." >&2
+                          exit 1
+                        fi
+                      done
+
+                      umask 077
+                      TEMP_DIR=$(mktemp -d "$AGENT_TEMPDIRECTORY/components-secret.XXXXXX")
+                      trap 'rm -rf -- "$TEMP_DIR"' EXIT
+                      # Identitat pública local: evita llegir el Secret abans del patch.
+                      jq -n '{apiVersion: "v1", kind: "Secret", metadata: {name: "rabbitmq-credentials", namespace: "tfg-data"}}' \
+                        > "$TEMP_DIR/secret-identity.json"
+                      # Les credencials només circulen per stdin, sense arguments ni fitxers privats.
+                      if ! jq -n '{stringData: {RABBITMQ_DEFAULT_USER: env.RABBITMQ_DEFAULT_USER, RABBITMQ_DEFAULT_PASS: env.RABBITMQ_DEFAULT_PASS, RABBITMQ_ERLANG_COOKIE: env.RABBITMQ_ERLANG_COOKIE}}' | \
+                        kubectl patch -f "$TEMP_DIR/secret-identity.json" -n tfg-data \
+                          --type=merge --patch-file=/dev/stdin -o name \
+                          >/dev/null 2>"$TEMP_DIR/secret-error"; then
+                        echo 'ERROR: no s’ha pogut actualitzar el Secret; revisar existència i RBAC.' >&2
+                        exit 1
+                      fi
+                    displayName: Actualitzar el Secret de RabbitMQ
+                    env:
+                      RABBITMQ_DEFAULT_USER: $(RABBITMQ_DEFAULT_USER)
+                      RABBITMQ_DEFAULT_PASS: $(RABBITMQ_DEFAULT_PASS)
+                      RABBITMQ_ERLANG_COOKIE: $(RABBITMQ_ERLANG_COOKIE)
+                  - bash: |
+                      set -euo pipefail
+                      kubectl apply --dry-run=server -k infra/k8s/rabbitmq > /dev/null
+                      kubectl apply -k infra/k8s/rabbitmq
+                      kubectl rollout status statefulset/rabbitmq -n tfg-data --timeout=300s
+                      kubectl get pods,services,pvc -n tfg-data
+                    displayName: Desplegar RabbitMQ
+                - ${{ if or(eq(parameters.tots, true), eq(parameters.observability, true)) }}:
+                  - bash: |
+                      set -euo pipefail
+                      # Validem el conjunt i despleguem els components en ordre de dependència.
+                      kubectl apply --dry-run=server -k infra/k8s/observability > /dev/null
+                      kubectl apply -k infra/k8s/observability/elasticsearch
+                      kubectl rollout status statefulset/elasticsearch -n tfg-observability --timeout=600s
+                      kubectl apply -k infra/k8s/observability/kibana
+                      kubectl rollout status deployment/kibana -n tfg-observability --timeout=600s
+                      kubectl apply -k infra/k8s/observability/elastic-agent
+                      kubectl rollout status daemonset/elastic-agent -n tfg-observability --timeout=300s
+                      kubectl get pods,services,pvc -n tfg-observability
+                    displayName: Desplegar Elasticsearch, Kibana i Elastic Agent
+                - ${{ if or(eq(parameters.tots, true), eq(parameters.redisinsight, true)) }}:
+                  - bash: |
+                      set -euo pipefail
+                      kubectl apply --dry-run=server -k infra/k8s/redisinsight > /dev/null
+                      kubectl apply -k infra/k8s/redisinsight
+                      kubectl rollout status deployment/redisinsight -n tfg-data --timeout=300s
+                      kubectl get pods,services,pvc -n tfg-data
+                    displayName: Desplegar Redis Insight
+                - ${{ if or(eq(parameters.tots, true), eq(parameters.krakend, true)) }}:
+                  - bash: |
+                      set -euo pipefail
+                      kubectl apply --dry-run=server -k infra/k8s/krakend > /dev/null
+                      kubectl apply -k infra/k8s/krakend
+                      kubectl rollout status deployment/krakend -n tfg-app --timeout=180s
+                      kubectl get pods,services,pvc -n tfg-app
+                    displayName: Desplegar KrakenD

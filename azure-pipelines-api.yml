@@ -1,0 +1,506 @@
+parameters:
+  - name: versionNexus
+    displayName: Versió de Nexus
+    type: string
+    default: none
+
+trigger:
+  paths:
+    exclude:
+      - infra/*
+      - infra/k8s/api/active-replicas.json
+      - docs/*
+      - azure-pipelines-api.yml
+      - azure-pipelines-api-rollback.yml
+      - azure-pipelines-api-scale.yml
+      - azure-pipelines-components.yml
+  branches:
+    include:
+      - main
+  tags:
+    exclude:
+      - '*'
+pool:
+  name: TFG-Linux
+  demands:
+    - Agent.Name -equals tfg-linux-01
+variables:
+  - group: tfg-api-lab
+  - name: apiVersion
+    ${{ if eq(parameters.versionNexus, 'none') }}:
+      value: $[ format('0.1.{0}', variables['Build.BuildId']) ]
+    ${{ else }}:
+      value: ${{ parameters.versionNexus }}
+  - name: apiRegistry
+    value: 172.28.60.10:8082
+  - name: apiRepository
+    value: tfg-api
+  - name: apiCheckHost
+    value: 172.28.60.10
+  - name: apiPreviewUrl
+    value: http://172.28.60.10:30081
+  - name: apiImage
+    value: "$(apiRegistry)/$(apiRepository):$(apiVersion)"
+stages:
+  - ${{ if eq(parameters.versionNexus, 'none') }}:
+    - stage: ConstruirPublicar
+      displayName: 1 - Generar la versió, compilar l’API i publicar la imatge
+      jobs:
+        - job: ConstruirPublicarApi
+          displayName: Construcció i publicació de l’API
+          steps:
+            - checkout: self
+              clean: true
+              persistCredentials: false
+            - bash: |
+                set -euo pipefail
+
+                echo "Versió candidata: $API_VERSION"
+                echo "Imatge candidata: $API_IMAGE"
+              displayName: Mostrar la versió de l’API i la imatge candidata
+              env:
+                API_VERSION: $(apiVersion)
+                API_IMAGE: $(apiImage)
+            - bash: |
+                set -euo pipefail
+
+                dotnet restore src/Banking.Api/Banking.Api.csproj --configfile NuGet.Config
+                dotnet build src/Banking.Api/Banking.Api.csproj -c Release --no-restore -p:Version="$API_VERSION" -p:UseAppHost=false
+              displayName: Compilar l’API
+              env:
+                API_VERSION: $(apiVersion)
+            - bash: |
+                set -euo pipefail
+
+                dotnet publish src/Banking.Api/Banking.Api.csproj -c Release --no-build --no-restore -o "$BUILD_ARTIFACTSTAGINGDIRECTORY/api" -p:Version="$API_VERSION" -p:UseAppHost=false
+              displayName: Publicar l'API
+              env:
+                API_VERSION: $(apiVersion)
+            - bash: |
+                set -euo pipefail
+
+                docker build --platform linux/amd64 -f infra/api/dockerfile --label "version=$API_VERSION" --label "revision=$BUILD_SOURCEVERSION" -t "$API_IMAGE" "$BUILD_ARTIFACTSTAGINGDIRECTORY/api"
+              displayName: Crear la imatge de l’API
+              env:
+                API_VERSION: $(apiVersion)
+                API_IMAGE: $(apiImage)
+            - bash: |
+                set -euo pipefail
+
+                CONTAINER_TEMP_NAME="tfg-api-check-$BUILD_BUILDID-$SYSTEM_JOBATTEMPT"
+                echo "Preparant contenidor temporal $CONTAINER_TEMP_NAME..."
+
+                trap 'docker rm -f "$CONTAINER_TEMP_NAME" >/dev/null 2>&1 || true' EXIT
+
+                # Comprovem l’arrencada i la versió de la imatge amb les dependències externes desactivades.
+                docker run -d --name "$CONTAINER_TEMP_NAME" \
+                  -p "$API_CHECK_HOST::8080" \
+                  -e ASPNETCORE_ENVIRONMENT=Production \
+                  -e Database__Enabled=false -e Redis__Enabled=false -e RabbitMq__Enabled=false \
+                  "$API_IMAGE" >/dev/null
+
+                CONTAINER_TEMP_URL="http://$(docker port "$CONTAINER_TEMP_NAME" 8080/tcp)"
+
+                echo 'Esperant liveness de la imatge...'
+                if ! curl --fail --silent --show-error --max-time 2 \
+                  --retry 20 --retry-connrefused --retry-delay 1 --retry-max-time 30 \
+                  "$CONTAINER_TEMP_URL/health/live" --output /dev/null; then
+                  docker logs --tail 60 "$CONTAINER_TEMP_NAME"
+                  exit 1
+                fi
+
+                echo 'Recuperant versió de la imatge...'
+                CONTAINER_VERSION=$(curl --fail --silent --show-error --max-time 5 \
+                  "$CONTAINER_TEMP_URL/version" | jq -er '.version')
+
+                echo "Versió candidata: $API_VERSION | Versió rebuda: $CONTAINER_VERSION"
+                if [[ "$CONTAINER_VERSION" != "$API_VERSION" ]]; then
+                  echo 'ERROR: la versió de la imatge no coincideix amb la candidata.' >&2
+                  exit 1
+                fi
+              displayName: Comprovar la imatge creada
+              env:
+                API_VERSION: $(apiVersion)
+                API_IMAGE: $(apiImage)
+                API_CHECK_HOST: $(apiCheckHost)
+            - bash: |
+                set -euo pipefail
+
+                if [[ -z "$NEXUS_USERNAME" || "$NEXUS_USERNAME" == '$('* ]]; then
+                  echo 'ERROR: configura NEXUS_USERNAME a les variables d’Azure Pipelines.' >&2
+                  exit 1
+                fi
+                if [[ -z "$NEXUS_PASSWORD" || "$NEXUS_PASSWORD" == '$('* ]]; then
+                  echo 'ERROR: configura NEXUS_PASSWORD com a variable secreta d’Azure Pipelines.' >&2
+                  exit 1
+                fi
+                umask 077
+                DOCKER_CONFIG_DIR=$(mktemp -d "$AGENT_TEMPDIRECTORY/tfg-nexus.XXXXXX")
+                export DOCKER_CONFIG="$DOCKER_CONFIG_DIR"
+                trap 'rm -rf -- "$DOCKER_CONFIG_DIR"' EXIT
+                echo 'Publicant la imatge a Nexus...'
+                printf '%s' "$NEXUS_PASSWORD" | docker login "$API_REGISTRY" \
+                  --username "$NEXUS_USERNAME" --password-stdin
+                docker push "$API_IMAGE"
+                # Comprovem la descàrrega anònima de la imatge des de l’agent.
+                docker logout "$API_REGISTRY"
+                echo 'Comprovant la descàrrega de la versió publicada...'
+                docker pull "$API_IMAGE"
+                echo "Imatge publicada: $API_IMAGE"
+              displayName: Publicar la imatge a Nexus
+              env:
+                API_IMAGE: $(apiImage)
+                API_REGISTRY: $(apiRegistry)
+                NEXUS_USERNAME: $(NEXUS_USERNAME)
+                NEXUS_PASSWORD: $(NEXUS_PASSWORD)
+            - bash: |
+                set -euo pipefail
+
+                echo 'Creant el tag de la versió publicada...'
+                # El tag identifica el commit compilat, encara que main hagi avançat.
+                git -c user.name='TFG CI' -c user.email='tfg-ci@example.invalid' \
+                  tag -a "$API_VERSION" "$BUILD_SOURCEVERSION" \
+                  -m "Publica la imatge de l’API $API_VERSION"
+                git --config-env=http.extraheader=GIT_AUTH_HEADER \
+                  push origin "refs/tags/$API_VERSION:refs/tags/$API_VERSION"
+                echo "Tag publicat: $API_VERSION (commit $BUILD_SOURCEVERSION)"
+              displayName: Crear el tag de la versió publicada
+              condition: succeeded()
+              env:
+                API_VERSION: $(apiVersion)
+                GIT_AUTH_HEADER: 'AUTHORIZATION: bearer $(System.AccessToken)'
+  - stage: DesplegarApi
+    displayName: 2 - Desplegar l'API a Kubernetes i activar la nova versió
+    ${{ if eq(parameters.versionNexus, 'none') }}:
+      dependsOn: ConstruirPublicar
+    ${{ else }}:
+      dependsOn: []
+    condition: succeeded()
+    lockBehavior: sequential
+    jobs:
+      - deployment: PrepararProvarCandidat
+        displayName: Configuració, desplegament i versió del candidat
+        environment: tfg-api-lab
+        timeoutInMinutes: 15
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: none
+                - bash: |
+                    set -euo pipefail
+
+                    if [[ ! "$API_VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+                      echo 'ERROR: indica una versió vàlida publicada a Nexus.' >&2
+                      exit 1
+                    fi
+                    echo "Comprovant la imatge de Nexus: $CANDIDATE_IMAGE"
+                    docker pull "$CANDIDATE_IMAGE"
+                    IMAGE_COMMIT=$(docker image inspect "$CANDIDATE_IMAGE" | \
+                      jq -c '.[0].Config.Labels | .revision // .["org.opencontainers.image.revision"] // null')
+                    echo 'Consultant el color actiu... '
+                    ACTIVE_SERVICE=$(kubectl get service api-active -n tfg-app -o json)
+                    test "$(jq -r '.spec.selector.app' <<<"$ACTIVE_SERVICE")" = banking-api
+                    ACTIVE_COLOR=$(jq -r '.spec.selector.color' <<<"$ACTIVE_SERVICE")
+                    case "$ACTIVE_COLOR" in
+                      none) CANDIDATE_COLOR=blue ;;
+                      blue) CANDIDATE_COLOR=green ;;
+                      green) CANDIDATE_COLOR=blue ;;
+                      *) echo 'ERROR: selector actiu desconegut; revisar estat abans de continuar.' >&2; exit 1 ;;
+                    esac
+                    PREVIOUS_DEPLOYMENT=null
+                    if [[ "$ACTIVE_COLOR" != none ]]; then
+                      # Només metadades públiques; no es llegeix el Secret actiu.
+                      PREVIOUS_DEPLOYMENT=$(kubectl get deployment "api-$ACTIVE_COLOR" -n tfg-app -o json | \
+                        jq -c '{image: .spec.template.spec.containers[0].image,
+                          version: .spec.template.metadata.annotations["tfg/version"],
+                          configRevision: .spec.template.metadata.annotations["tfg/config-revision"]}')
+                    fi
+                    CANDIDATE_DEPLOYMENT=$(kubectl get deployment "api-$CANDIDATE_COLOR" -n tfg-app -o json)
+                    jq -e --arg color "$CANDIDATE_COLOR" \
+                      '.spec.selector.matchLabels == {app: "banking-api", color: $color}
+                       and .spec.template.spec.containers[0].name == "api"
+                       and .spec.template.spec.containers[0].envFrom == [{secretRef: {name: ("api-" + $color + "-settings")}}]' \
+                      <<<"$CANDIDATE_DEPLOYMENT" >/dev/null
+                    kubectl get service api-preview -n tfg-app -o name >/dev/null
+                    kubectl auth can-i patch "secret/api-$CANDIDATE_COLOR-settings" -n tfg-app >/dev/null
+                    echo "Actiu: $ACTIVE_COLOR; candidat: $CANDIDATE_COLOR; versió: $API_VERSION"
+                    CONFIG_REVISION="$BUILD_BUILDID-$SYSTEM_STAGEATTEMPT-$SYSTEM_JOBATTEMPT"
+                    echo "Imatge candidata: $CANDIDATE_IMAGE; revisió de configuració: $CONFIG_REVISION"
+                    CANDIDATE_DATA=$(jq -cn --arg color "$CANDIDATE_COLOR" --arg active "$ACTIVE_COLOR" \
+                      --arg version "$API_VERSION" --arg image "$CANDIDATE_IMAGE" --arg revision "$CONFIG_REVISION" \
+                      --argjson previous "$PREVIOUS_DEPLOYMENT" --argjson commit "$IMAGE_COMMIT" \
+                      '{candidate: $color, activeColor: $active, version: $version, image: $image,
+                        configRevision: $revision, commit: $commit, previous: $previous, checks: [], activated: false}')
+                    CANDIDATE_DATA=${CANDIDATE_DATA//'%'/'%AZP25'}
+                    echo "##vso[task.setvariable variable=candidateData]$CANDIDATE_DATA"
+                  displayName: Identificar el color actiu i triar el color candidat
+                  env:
+                    API_VERSION: $(apiVersion)
+                    CANDIDATE_IMAGE: $(apiImage)
+                - bash: |
+                    set -euo pipefail
+
+                    CANDIDATE_COLOR=$(jq -er .candidate <<<"$CANDIDATE_STATE")
+                    echo "Aturant el color candidat: $CANDIDATE_COLOR"
+                    # Aturar el color en espera abans de substituir la seva configuració.
+                    kubectl patch deployment "api-$CANDIDATE_COLOR" -n tfg-app --type=merge \
+                      -p '{"spec":{"replicas":0}}' -o name
+                    kubectl wait --for=delete pod -n tfg-app \
+                      -l "app=banking-api,color=$CANDIDATE_COLOR" --timeout=90s
+                  displayName: Aturar el color candidat
+                  env:
+                    CANDIDATE_STATE: $(candidateData)
+                - bash: |
+                    set +x
+                    set -euo pipefail
+
+                    CANDIDATE_COLOR=$(jq -er .candidate <<<"$CANDIDATE_STATE")
+                    umask 077
+                    TEMP_DIR=$(mktemp -d "$AGENT_TEMPDIRECTORY/api-candidate.XXXXXX")
+                    trap 'rm -rf -- "$TEMP_DIR"' EXIT
+                    # Azure deixa la macro literal quan falta una variable de Library.
+                    for NAME in DATABASE_RECREATE DATABASE_CONNECTION_STRING REDIS_CONNECTION_STRING RABBITMQ_URI ELASTIC_AGENT_URI; do
+                      if [[ "${!NAME}" == '$('*')' || -z "${!NAME//[[:space:]]/}" ]]; then
+                        printf -v "$NAME" '%s' ''
+                      fi
+                    done
+                    export DATABASE_RECREATE=${DATABASE_RECREATE:-false}
+                    for FLAG in DATABASE_ENABLED DATABASE_RECREATE REDIS_ENABLED RABBITMQ_ENABLED; do
+                      VALUE=${!FLAG}
+                      if [[ "${VALUE,,}" != true && "${VALUE,,}" != false ]]; then
+                        echo "ERROR: $FLAG ha de ser true o false a Library." >&2
+                        exit 1
+                      fi
+                    done
+                    if [[ "${DATABASE_ENABLED,,}" == true && -z "$DATABASE_CONNECTION_STRING" ]]; then
+                      echo 'ERROR: falta ConnectionStrings__Banking a Library.' >&2
+                      exit 1
+                    fi
+                    if [[ "${REDIS_ENABLED,,}" == true && -z "$REDIS_CONNECTION_STRING" ]]; then
+                      echo 'ERROR: falta Redis__ConnectionString a Library.' >&2
+                      exit 1
+                    fi
+                    if [[ "${RABBITMQ_ENABLED,,}" == true && -z "$RABBITMQ_URI" ]]; then
+                      echo 'ERROR: falta RabbitMq__Uri a Library.' >&2
+                      exit 1
+                    fi
+                    echo 'Actualitzant la configuració del candidat...'
+                    # Amb -f s’aporta la identitat local i s’evita el GET previ de patch per nom.
+                    jq -n --arg name "api-$CANDIDATE_COLOR-settings" \
+                      '{apiVersion: "v1", kind: "Secret", metadata: {name: $name, namespace: "tfg-app"}}' \
+                      > "$TEMP_DIR/secret-identity.json"
+                    # El payload privat circula per stdin, sense arguments ni fitxers de credencials.
+                    if ! jq -n '{stringData: {
+                        ConnectionStrings__Banking: env.DATABASE_CONNECTION_STRING,
+                        Database__Enabled: env.DATABASE_ENABLED,
+                        Database__RecreateOnStartup: env.DATABASE_RECREATE,
+                        Redis__Enabled: env.REDIS_ENABLED,
+                        Redis__ConnectionString: env.REDIS_CONNECTION_STRING,
+                        RabbitMq__Enabled: env.RABBITMQ_ENABLED,
+                        RabbitMq__Uri: env.RABBITMQ_URI,
+                        ElasticAgent__Uri: env.ELASTIC_AGENT_URI
+                      }}' | kubectl patch -f "$TEMP_DIR/secret-identity.json" -n tfg-app \
+                        --type=merge --patch-file=/dev/stdin -o name \
+                        >/dev/null 2>"$TEMP_DIR/secret-error"; then
+                      echo 'ERROR: no s’ha pogut actualitzar el Secret candidat; revisar existència i RBAC.' >&2
+                      exit 1
+                    fi
+                  displayName: Actualitzar el Secret del candidat
+                  env:
+                    CANDIDATE_STATE: $(candidateData)
+                    DATABASE_CONNECTION_STRING: $(ConnectionStrings__Banking)
+                    DATABASE_ENABLED: $(Database__Enabled)
+                    DATABASE_RECREATE: $(Database__RecreateOnStartup)
+                    REDIS_ENABLED: $(Redis__Enabled)
+                    REDIS_CONNECTION_STRING: $(Redis__ConnectionString)
+                    RABBITMQ_ENABLED: $(RabbitMq__Enabled)
+                    RABBITMQ_URI: $(RabbitMq__Uri)
+                    ELASTIC_AGENT_URI: $(ElasticAgent__Uri)
+                - bash: |
+                    set -euo pipefail
+
+                    CANDIDATE_COLOR=$(jq -er .candidate <<<"$CANDIDATE_STATE")
+                    ACTIVE_COLOR=$(jq -er .activeColor <<<"$CANDIDATE_STATE")
+                    CANDIDATE_IMAGE=$(jq -er .image <<<"$CANDIDATE_STATE")
+                    CONFIG_REVISION=$(jq -er .configRevision <<<"$CANDIDATE_STATE")
+                    echo "Desplegant la imatge candidata al color $CANDIDATE_COLOR..."
+                    # El color actiu es conserva mentre es prepara la candidata.
+                    test "$(kubectl get service api-active -n tfg-app -o jsonpath='{.spec.selector.color}')" = "$ACTIVE_COLOR"
+                    jq -n --arg image "$CANDIDATE_IMAGE" --arg version "$API_VERSION" --arg color "$CANDIDATE_COLOR" \
+                      --argjson commit "$(jq -c .commit <<<"$CANDIDATE_STATE")" --arg revision "$CONFIG_REVISION" \
+                      '{spec: {replicas: 1, template: {metadata: {annotations: {
+                        "tfg/version": $version, "tfg/commit": $commit, "tfg/config-revision": $revision}},
+                        spec: {containers: [{name: "api", image: $image, env: [
+                          {name: "RabbitMq__ConsumerEnabled", value: "false"},
+                          {name: "API_COLOR", value: $color},
+                          {name: "POD_NAME", valueFrom: {fieldRef: {fieldPath: "metadata.name"}}}
+                        ]}]}}}}' | \
+                      kubectl patch deployment "api-$CANDIDATE_COLOR" -n tfg-app \
+                        --type=strategic --patch-file=/dev/stdin -o name
+                    kubectl rollout status deployment/"api-$CANDIDATE_COLOR" -n tfg-app --timeout=240s
+                  displayName: Desplegar la imatge candidata
+                  env:
+                    CANDIDATE_STATE: $(candidateData)
+                    API_VERSION: $(apiVersion)
+                - bash: |
+                    set -euo pipefail
+
+                    CANDIDATE_COLOR=$(jq -er .candidate <<<"$CANDIDATE_STATE")
+                    ACTIVE_COLOR=$(jq -er .activeColor <<<"$CANDIDATE_STATE")
+                    jq -n --arg color "$CANDIDATE_COLOR" '{spec: {selector: {app: "banking-api", color: $color}}}' | \
+                      kubectl patch service api-preview -n tfg-app --type=merge --patch-file=/dev/stdin -o name
+                    echo "Accés preview: $API_PREVIEW_URL"
+                    echo "Esperant la versió $API_VERSION a preview (fins a 60 segons)..."
+                    # El canvi de selector pot trigar uns segons a propagar-se als endpoints.
+                    PREVIEW_VERSION='sense resposta'
+                    VERSION_DEADLINE=$((SECONDS + 60))
+                    while true; do
+                      REMAINING_SECONDS=$((VERSION_DEADLINE - SECONDS))
+                      if (( REMAINING_SECONDS <= 0 )); then
+                        echo "ERROR: preview no mostra la versió esperada $API_VERSION. Última rebuda: $PREVIEW_VERSION" >&2
+                        exit 1
+                      fi
+                      REQUEST_TIMEOUT=$((REMAINING_SECONDS < 5 ? REMAINING_SECONDS : 5))
+                      if PREVIEW_VERSION=$(curl --fail --silent --max-time "$REQUEST_TIMEOUT" "$API_PREVIEW_URL/version" |
+                        jq -er '.version | strings' 2>/dev/null); then
+                        if [[ "$PREVIEW_VERSION" == "$API_VERSION" ]]; then break; fi
+                      else
+                        PREVIEW_VERSION='sense resposta vàlida'
+                      fi
+                      echo "Esperant propagació de preview. Versió rebuda: $PREVIEW_VERSION"
+                      REMAINING_SECONDS=$((VERSION_DEADLINE - SECONDS))
+                      if (( REMAINING_SECONDS > 0 )); then
+                        sleep "$((REMAINING_SECONDS < 2 ? REMAINING_SECONDS : 2))"
+                      fi
+                    done
+                    echo 'Versió correcta; comprovant liveness i readiness de la candidata...'
+                    curl --fail --silent --show-error --max-time 5 "$API_PREVIEW_URL/health/live" >/dev/null
+                    curl --fail --silent --show-error --max-time 10 "$API_PREVIEW_URL/health/ready" >/dev/null
+                    test "$(kubectl get service api-active -n tfg-app -o jsonpath='{.spec.selector.color}')" = "$ACTIVE_COLOR"
+                    echo 'Candidat comprovat. api-active es conserva fins a l’aprovació i activació.'
+                    CANDIDATE_STATE_VALUE=$(jq -c '.checks = ["version", "liveness", "readiness"]' <<<"$CANDIDATE_STATE")
+                    CANDIDATE_STATE_VALUE=${CANDIDATE_STATE_VALUE//'%'/'%AZP25'}
+                    echo "##vso[task.setvariable variable=candidateState;isOutput=true]$CANDIDATE_STATE_VALUE"
+                  name: ProvarCandidat
+                  displayName: Comprovar la versió i la salut de la candidata per api-preview
+                  env:
+                    CANDIDATE_STATE: $(candidateData)
+                    API_VERSION: $(apiVersion)
+                    API_PREVIEW_URL: $(apiPreviewUrl)
+      - job: AprovarCandidat
+        displayName: Aprovació manual de la candidata
+        dependsOn: PrepararProvarCandidat
+        condition: succeeded()
+        pool: server
+        timeoutInMinutes: 65
+        steps:
+          - task: ManualValidation@1
+            displayName: Revisar la candidata i autoritzar-ne l’activació
+            timeoutInMinutes: 60
+            inputs:
+              notifyUsers: ''
+              allowApproversToApproveTheirOwnRuns: true
+              instructions: |
+                Revisa als logs les comprovacions de la versió candidata $(apiVersion).
+                Prova manual opcional a Scalar ($(apiPreviewUrl)/scalar/v1).
+                Resume aprova el canvi de color actiu. Reject o el venciment del termini cancel·len l’activació.
+              onTimeout: reject
+      - job: ActivarCandidat
+        displayName: Activar la candidata aprovada
+        dependsOn:
+          - AprovarCandidat
+          - PrepararProvarCandidat
+        condition: succeeded()
+        variables:
+          candidateState: $[ dependencies.PrepararProvarCandidat.outputs['PrepararProvarCandidat.ProvarCandidat.candidateState'] ]
+        steps:
+          - checkout: self
+            clean: true
+            persistCredentials: false
+          - bash: |
+              set -euo pipefail
+
+              if ! ACTIVE_REPLICAS=$(jq -ser 'select(length == 1) | .[0].replicas
+                | select(type == "number" and isfinite and . >= 1 and . <= 2147483647 and . == floor) | floor' infra/k8s/api/active-replicas.json); then
+                echo 'ERROR: active-replicas.json ha de definir replicas com un enter entre 1 i 2147483647.' >&2
+                exit 1
+              fi
+
+              echo 'Comprovant la identitat de la candidata aprovada...'
+              CANDIDATE_COLOR=$(jq -er .candidate <<<"$CANDIDATE_STATE")
+              PREVIOUS_COLOR=$(jq -er .activeColor <<<"$CANDIDATE_STATE")
+              jq -e --arg version "$API_VERSION" \
+                '.version == $version and .activated == false
+                 and (.candidate == "blue" or .candidate == "green")
+                 and (.activeColor == "none" or .activeColor == "blue" or .activeColor == "green")
+                 and .candidate != .activeColor
+                 and .checks == ["version", "liveness", "readiness"]' <<<"$CANDIDATE_STATE" >/dev/null
+              ACTIVE_SERVICE=$(kubectl get service api-active -n tfg-app -o json)
+              jq -e --arg color "$PREVIOUS_COLOR" \
+                '.spec.selector == {app: "banking-api", color: $color}' <<<"$ACTIVE_SERVICE" >/dev/null
+              # Comprovació tècnica d’identitat i disponibilitat; no repeteix les proves HTTP.
+              kubectl get deployment "api-$CANDIDATE_COLOR" -n tfg-app -o json | \
+                jq -e --argjson state "$CANDIDATE_STATE" \
+                  '.spec.template.spec.containers[0].image == $state.image
+                   and .spec.template.metadata.annotations["tfg/version"] == $state.version
+                   and .spec.template.metadata.annotations["tfg/config-revision"] == $state.configRevision
+                   and .spec.strategy.type == "Recreate"
+                   and any(.spec.template.spec.containers[0].env[]?;
+                     .name == "RabbitMq__ConsumerEnabled" and .value == "false")
+                   and .spec.replicas > 0
+                   and .status.observedGeneration >= .metadata.generation
+                   and .status.updatedReplicas == .spec.replicas
+                   and .status.readyReplicas == .spec.replicas' >/dev/null
+              SERVICE_RESOURCE_VERSION=$(jq -er .metadata.resourceVersion <<<"$ACTIVE_SERVICE")
+              LAST_ACTIVATION=$(jq -c '{activeColor: .candidate, version, previous}' <<<"$CANDIDATE_STATE")
+              SERVICE_ANNOTATIONS=$(jq -c '.metadata.annotations // {}' <<<"$ACTIVE_SERVICE")
+              # El selector HTTP no atura consumidors: cal esperar la recreació sense consumidor.
+              HANDOVER_PHASE="desactivar el consumidor anterior"
+              trap 'echo "ERROR: traspàs interromput en $HANDOVER_PHASE. Reviseu api-active i els flags dels dos colors abans de repetir; no es restaura automàticament." >&2' ERR
+              if [[ "$PREVIOUS_COLOR" != none ]]; then
+                kubectl get deployment "api-$PREVIOUS_COLOR" -n tfg-app -o json | \
+                  jq -e '.spec.strategy.type == "Recreate"' >/dev/null
+                echo "Pas del traspàs: ${HANDOVER_PHASE}. S’espera el desplegament dels pods amb el nou valor del consumidor."
+                kubectl patch deployment "api-$PREVIOUS_COLOR" -n tfg-app --type=strategic \
+                  -p '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"api","env":[{"name":"RabbitMq__ConsumerEnabled","value":"false"}]}]}}}}'
+                kubectl rollout status deployment/"api-$PREVIOUS_COLOR" -n tfg-app --timeout=240s
+              fi
+              HANDOVER_PHASE="commutar HTTP al color candidat i registrar l’última activació"
+              echo "Activant el color $CANDIDATE_COLOR. S’actualitzen junts el selector d’api-active i el registre tfg/activation."
+              # El test de resourceVersion rebutja una modificació concurrent del Service.
+              jq -n --arg revision "$SERVICE_RESOURCE_VERSION" --arg previous "$PREVIOUS_COLOR" \
+                --arg color "$CANDIDATE_COLOR" --arg activation "$LAST_ACTIVATION" \
+                --argjson annotations "$SERVICE_ANNOTATIONS" \
+                '[{op: "test", path: "/metadata/resourceVersion", value: $revision},
+                  {op: "test", path: "/spec/selector/color", value: $previous},
+                  {op: "replace", path: "/spec/selector/color", value: $color},
+                  {op: "add", path: "/metadata/annotations",
+                   value: ($annotations + {"tfg/activation": $activation})}]' | \
+                kubectl patch service api-active -n tfg-app --type=json --patch-file=/dev/stdin -o json | \
+                jq -e --arg color "$CANDIDATE_COLOR" '.spec.selector.color == $color' >/dev/null
+              HANDOVER_PHASE="habilitar el consumidor del nou color actiu"
+              echo "Pas del traspàs: ${HANDOVER_PHASE}. S’espera el desplegament dels pods amb el nou valor del consumidor."
+              jq -n --argjson replicas "$ACTIVE_REPLICAS" \
+                '{spec: {replicas: $replicas, template: {spec: {containers: [
+                  {name: "api", env: [{name: "RabbitMq__ConsumerEnabled", value: "true"}]}
+                ]}}}}' | kubectl patch deployment "api-$CANDIDATE_COLOR" -n tfg-app --type=strategic --patch-file=/dev/stdin
+              kubectl rollout status deployment/"api-$CANDIDATE_COLOR" -n tfg-app --timeout=240s
+              trap - ERR
+              PREVIEW_COLOR="$PREVIOUS_COLOR"
+              if [[ "$PREVIEW_COLOR" == none ]]; then
+                # En el primer desplegament s’activa Blue i Green queda en espera sense pods.
+                PREVIEW_COLOR=green
+              fi
+              if ! jq -n --arg color "$PREVIEW_COLOR" '{spec: {selector: {color: $color}}}' |
+                kubectl patch service api-preview -n tfg-app --type=merge --patch-file=/dev/stdin -o name; then
+                echo "ERROR: api-active ja apunta al nou color; no s’ha pogut actualitzar api-preview. Reviseu els selectors abans de repetir." >&2
+                exit 1
+              fi
+              echo "api-preview selecciona el color $PREVIEW_COLOR."
+              echo "Registre de l’última activació: $LAST_ACTIVATION"
+              echo "Activació completada: $CANDIDATE_COLOR, versió $API_VERSION, $ACTIVE_REPLICAS rèpliques."
+            displayName: Revalidar la candidata, activar-la i registrar el desplegament anterior
+            env:
+              API_VERSION: $(apiVersion)
+              CANDIDATE_STATE: $(candidateState)

@@ -1,0 +1,8 @@
+# Context de construcció: només la sortida de dotnet publish, sense el repositori.
+FROM 172.28.60.10:8083/dotnet/aspnet:10.0
+WORKDIR /app
+COPY . ./
+ENV ASPNETCORE_HTTP_PORTS=8080
+USER $APP_UID
+EXPOSE 8080
+ENTRYPOINT ["dotnet", "Banking.Api.dll"]

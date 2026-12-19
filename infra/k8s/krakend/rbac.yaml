@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: krakend-status
+  namespace: tfg-app
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: krakend-status
+  namespace: tfg-app
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    # KrakenD llegeix api-active per incloure el color actiu a la resposta de /version.
+    resourceNames: ["api-active"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: krakend-status
+  namespace: tfg-app
+subjects:
+  - kind: ServiceAccount
+    name: krakend-status
+    namespace: tfg-app
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: krakend-status

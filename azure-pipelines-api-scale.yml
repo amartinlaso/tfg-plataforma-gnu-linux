@@ -1,0 +1,54 @@
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - infra/k8s/api/active-replicas.json
+  tags:
+    exclude:
+      - '*'
+pr: none
+
+pool:
+  name: TFG-Linux
+  demands:
+    - Agent.Name -equals tfg-linux-01
+
+stages:
+  - stage: EscalarApi
+    displayName: Ajustar les rèpliques de l’API activa
+    lockBehavior: sequential
+    jobs:
+      - deployment: EscalarColorActiu
+        displayName: Aplicar les rèpliques definides a Git
+        environment: tfg-api-lab
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  clean: true
+                  persistCredentials: false
+                - download: none
+                - bash: |
+                    set -euo pipefail
+
+                    if ! ACTIVE_REPLICAS=$(jq -ser 'select(length == 1) | .[0].replicas
+                      | select(type == "number" and isfinite and . >= 1 and . <= 2147483647 and . == floor) | floor' infra/k8s/api/active-replicas.json); then
+                      echo 'ERROR: active-replicas.json ha de definir replicas com un enter entre 1 i 2147483647.' >&2
+                      exit 1
+                    fi
+                    # Consultem el selector actual perquè el color actiu pot haver canviat durant l’espera.
+                    ACTIVE_COLOR=$(kubectl get service api-active -n tfg-app -o json | jq -er '
+                      .spec.selector
+                      | select(.app == "banking-api" and (.color == "blue" or .color == "green"))
+                      | .color')
+                    echo "Ajustant api-$ACTIVE_COLOR a $ACTIVE_REPLICAS rèpliques des del commit $BUILD_SOURCEVERSION."
+                    # El patch de replicas conserva la plantilla i els permisos vigents de l’agent.
+                    kubectl patch deployment "api-$ACTIVE_COLOR" -n tfg-app --type=merge \
+                      -p "{\"spec\":{\"replicas\":$ACTIVE_REPLICAS}}"
+                    kubectl rollout status deployment/"api-$ACTIVE_COLOR" -n tfg-app --timeout=240s
+                    kubectl get deployment "api-$ACTIVE_COLOR" -n tfg-app
+                    kubectl get endpointslices -n tfg-app -l kubernetes.io/service-name=api-active
+                  displayName: Escalar el Deployment actiu i esperar les rèpliques

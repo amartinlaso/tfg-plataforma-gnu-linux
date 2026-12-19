@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redisinsight
+  labels:
+    app: redisinsight
+spec:
+  replicas: 1
+  revisionHistoryLimit: 1
+  # Recreate evita que dos pods obrin alhora la base SQLite del mateix volum.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: redisinsight
+  template:
+    metadata:
+      labels:
+        app: redisinsight
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        # El grup 1000 permet a l’usuari node de la imatge escriure al PVC.
+        fsGroup: 1000
+      containers:
+        - name: redisinsight
+          image: 172.28.60.10:8083/redis/redisinsight:3.8.0
+          ports:
+            - name: http
+              containerPort: 5540
+          env:
+            - name: RI_APP_HOST
+              value: "0.0.0.0"
+            - name: RI_APP_PORT
+              value: "5540"
+            - name: RI_REDIS_HOST
+              value: redis.tfg-data.svc.cluster.local
+            - name: RI_REDIS_PORT
+              value: "6379"
+            - name: RI_REDIS_ALIAS
+              value: TFG Redis
+            # L’operador revisa les condicions a la interfície durant el primer accés.
+            - name: RI_ACCEPT_TERMS_AND_CONDITIONS
+              value: "false"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /api/health/
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /api/health/
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health/
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: redisinsight-data

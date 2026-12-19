@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: elastic-agent
+  labels:
+    app: elastic-agent
+spec:
+  type: ClusterIP
+  selector:
+    app: elastic-agent
+  ports:
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http

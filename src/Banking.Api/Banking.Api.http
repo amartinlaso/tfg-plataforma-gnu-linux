@@ -1,0 +1,155 @@
+# Executar les peticions individualment amb REST Client o httpYac de VS Code.
+# La petició que encadena creació i consulta requereix httpYac.
+# Sense traceparent, la instrumentació genera la traça automàticament.
+# El gateway publica les rutes de negoci i de salut. A /version també retorna el color seleccionat.
+@baseUrl = http://172.28.60.10
+@gatewayPort = 30080
+@previewPort = 30081
+@gatewayUrl = {{baseUrl}}:{{gatewayPort}}
+@previewUrl = {{baseUrl}}:{{previewPort}}
+# Port-forward al pod preview per provar-lo quan readiness falla (vegeu docs/comandes-laboratori.md).
+@podUrl = http://127.0.0.1:18080
+
+# Substituir per un ID retornat pel POST o pel catàleg.
+@productId = 00000000-0000-0000-0000-000000000001
+# Comprovar que aquest ID no existeix abans de les proves 404.
+@missingProductId = 00000000-0000-0000-0000-000000000000
+
+# ============================================================================
+# Productes
+# ============================================================================
+
+### Productes — Llistar el catàleg (200); pot omplir la memòria cau
+GET {{gatewayUrl}}/api/products
+
+### Productes — Crear un producte fictici (201); modifica SQL
+# @name createProduct
+POST {{gatewayUrl}}/api/products
+Content-Type: application/json
+
+{
+  "name": "Compte Estalvi Demo - {{$guid}}",
+  "type": "Account",
+  "monthlyFee": {{$randomInt 0 10}},
+  "annualInterestRate": {{$randomInt 0 5}}
+}
+
+### Productes — Consultar un producte existent (200 amb productId vàlid)
+GET {{gatewayUrl}}/api/products/{{productId}}
+
+### Ruta no publicada al gateway (404)
+GET {{gatewayUrl}}/api/cards
+
+### Productes — Crear i consultar un producte (httpYac, 201 i 200)
+# Cada execució crea un producte nou abans de consultar-lo.
+# @forceRef createProduct
+GET {{gatewayUrl}}/api/products/{{createProduct.id}}
+
+### Productes — Actualitzar un producte (200); modifica SQL
+PUT {{gatewayUrl}}/api/products/{{productId}}
+Content-Type: application/json
+
+{
+  "name": "Account 185236 v2",
+  "type": "Account",
+  "monthlyFee": 6.6,
+  "annualInterestRate": 3.9783
+}
+
+### Productes — Crear amb comissió negativa (400); no crea dades
+POST {{gatewayUrl}}/api/products
+Content-Type: application/json
+
+{
+  "name": "Targeta Demo Invàlida",
+  "type": "Card",
+  "monthlyFee": -1,
+  "annualInterestRate": 0
+}
+
+### Productes — Actualitzar amb interès invàlid (400); no modifica dades
+PUT {{gatewayUrl}}/api/products/{{productId}}
+Content-Type: application/json
+
+{
+  "name": "Compte Demo Invàlid",
+  "type": "Account",
+  "monthlyFee": 0,
+  "annualInterestRate": 101
+}
+
+### Productes — Consultar un producte inexistent (404)
+GET {{gatewayUrl}}/api/products/{{missingProductId}}
+
+### Productes — Actualitzar un producte inexistent (404); no crea dades
+PUT {{gatewayUrl}}/api/products/{{missingProductId}}
+Content-Type: application/json
+
+{
+  "name": "Compte Inexistent",
+  "type": "Account",
+  "monthlyFee": 0,
+  "annualInterestRate": 0
+}
+
+### Productes — Consultar un producte inexistent directament a preview (404)
+GET {{previewUrl}}/api/products/{{missingProductId}}
+
+### Productes — Traça coneguda per cercar a Discover (404)
+# Alternativa opcional: reutilitza trace_id; limitar la cerca per hora.
+GET {{gatewayUrl}}/api/products/{{missingProductId}}
+traceparent: 00-0123456789abcdef0123456789abcdef-0123456789abcdef-01
+
+### Productes — SQL no disponible (503); requereix preparar la fallada només a preview
+# Connexió temporal incorrecta i consumidor desactivat al color de preview. Per al port-forward, vegeu docs/comandes-laboratori.md.
+# La petició no provoca la fallada; amb SQL disponible i ID inexistent retorna 404.
+# Esperar l’exportació de telemetria i restaurar preview; no activar cap pipeline mentrestant.
+GET {{podUrl}}/api/products/{{missingProductId}}
+
+# ============================================================================
+# Informació de productes
+# ============================================================================
+
+### Informació de productes — Sol·licitar informació (202 amb productId vàlid)
+# Publica un missatge real de laboratori. El 202 confirma publicació, no consum.
+# Seguir publicació, consum i ACK per messageId; sense propagació de traça al consumidor.
+POST {{gatewayUrl}}/api/products/{{productId}}/information-requests
+
+### Informació de productes — Producte inexistent (404); no publica cap missatge
+POST {{gatewayUrl}}/api/products/{{missingProductId}}/information-requests
+
+### Informació de productes — SQL no disponible (503); mateixa preparació de preview que en el cas anterior
+# Amb SQL disponible i ID inexistent retorna 404.
+# El cas no força una fallada RabbitMQ.
+POST {{podUrl}}/api/products/{{missingProductId}}/information-requests
+
+# ============================================================================
+# Estat de l’API
+# ============================================================================
+# A preview, /version retorna la versió de l’API. Les rutes d’estat queden fora de les traces i mètriques HTTP de negoci.
+
+### Estat de l’API — Versió compilada (200)
+GET {{previewUrl}}/version
+GET {{gatewayUrl}}/version
+
+### Estat de l’API — Procés viu (200); no comprova dependències
+GET {{previewUrl}}/health/live
+GET {{gatewayUrl}}/health/live
+
+### Estat de l’API — Preparació SQL (200 amb connexió i esquema disponibles)
+GET {{previewUrl}}/health/ready
+GET {{gatewayUrl}}/health/ready
+
+### Estat de l’API — Diagnòstic de dependències (200 si no hi ha serveis habilitats no disponibles)
+# Consulta SQL, PING Redis i connexió RabbitMQ; no publica missatges.
+GET {{previewUrl}}/health/dependencies
+GET {{gatewayUrl}}/health/dependencies
+
+### Estat de l’API — Procés viu durant la fallada SQL (200); requereix pod i túnel de prova
+GET {{podUrl}}/health/live
+
+### Estat de l’API — Preparació SQL durant la fallada (503); mateixa preparació preview
+GET {{podUrl}}/health/ready
+
+### Estat de l’API — Diagnòstic durant la fallada SQL (503); mateixa preparació preview
+GET {{podUrl}}/health/dependencies

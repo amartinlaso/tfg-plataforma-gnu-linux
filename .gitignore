@@ -1,0 +1,9 @@
+# .NET i configuració local
+**/bin/
+**/obj/
+/src/Banking.Api/appsettings.Local.json
+
+# Fitxers privats generats localment
+*.key
+**/kubeconfig
+.env

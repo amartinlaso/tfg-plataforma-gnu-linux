@@ -1,0 +1,182 @@
+trigger: none
+pr: none
+
+pool:
+  name: TFG-Linux
+  demands:
+    - Agent.Name -equals tfg-linux-01
+
+variables:
+  - name: apiActiveUrl
+    value: http://172.28.60.10:30080
+
+stages:
+  - stage: RetornarApi
+    displayName: Tornar al color anterior de l’API
+    lockBehavior: sequential
+    jobs:
+      - deployment: RetornarColorAnterior
+        displayName: Comprovar, retornar i confirmar l’API anterior
+        environment: tfg-api-lab
+        timeoutInMinutes: 15
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  clean: true
+                  persistCredentials: false
+                - download: none
+                - bash: |
+                    set -euo pipefail
+
+                    echo 'Consultant l’última activació...'
+                    ACTIVE_SERVICE=$(kubectl get service api-active -n tfg-app -o json)
+                    ACTIVE_COLOR=$(jq -er '.spec.selector.color' <<<"$ACTIVE_SERVICE")
+                    if ! LAST_ACTIVATION=$(jq -ce '.metadata.annotations["tfg/activation"] | fromjson' <<<"$ACTIVE_SERVICE" 2>/dev/null); then
+                      echo 'ERROR: no hi ha un registre d’activació vàlid; no es pot identificar la versió anterior.' >&2
+                      exit 1
+                    fi
+                    if ! jq -e --arg active "$ACTIVE_COLOR" \
+                      '.activeColor == $active
+                       and (.activeColor == "blue" or .activeColor == "green")
+                       and ([.version, .previous.version, .previous.image, .previous.configRevision]
+                            | all(.[]; type == "string" and length > 0))' <<<"$LAST_ACTIVATION" >/dev/null; then
+                      echo 'ERROR: retorn ràpid no disponible: no consta una versió anterior coherent. Cal redesplegar una versió conservada a Nexus.' >&2
+                      exit 1
+                    fi
+                    # Compara major.minor.build; normalitza també les versions antigues major.minor.0-ci.build i major.minor.0.build.
+                    echo 'Comprovant que la versió anterior sigui més antiga...'
+                    if ! jq -e \
+                      '[.previous.version, .version]
+                       | map(capture("^(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.(?:0(?:-ci\\.|\\.))?(?<build>[0-9]+)$")
+                             | [.major, .minor, .build] | map(tonumber))
+                       | length == 2 and .[0] < .[1]' <<<"$LAST_ACTIVATION" >/dev/null 2>&1; then
+                      echo "ERROR: retorn rebutjat: la versió $(jq -r '.previous.version' <<<"$LAST_ACTIVATION") no és inferior a l’activa $(jq -r '.version' <<<"$LAST_ACTIVATION"), o el format de versió no és reconegut." >&2
+                      exit 1
+                    fi
+                    jq -e --arg color "$ACTIVE_COLOR" \
+                      '.spec.selector == {app: "banking-api", color: $color}' <<<"$ACTIVE_SERVICE" >/dev/null
+                    case "$ACTIVE_COLOR" in
+                      blue) PREVIOUS_COLOR=green ;;
+                      green) PREVIOUS_COLOR=blue ;;
+                    esac
+                    PREVIOUS_DEPLOYMENT=$(jq -c '.previous' <<<"$LAST_ACTIVATION")
+
+                    echo "Comprovant la versió anterior al color $PREVIOUS_COLOR..."
+                    if ! kubectl get deployment "api-$PREVIOUS_COLOR" -n tfg-app -o json | \
+                      jq -e --arg color "$PREVIOUS_COLOR" --argjson previous "$PREVIOUS_DEPLOYMENT" \
+                        '.spec.selector.matchLabels == {app: "banking-api", color: $color}
+                         and .spec.template.metadata.labels.app == "banking-api"
+                         and .spec.template.metadata.labels.color == $color
+                         and .spec.template.spec.containers[0].name == "api"
+                         and .spec.template.spec.containers[0].image == $previous.image
+                         and .spec.template.spec.containers[0].envFrom == [{secretRef: {name: ("api-" + $color + "-settings")}}]
+                         and .spec.template.metadata.annotations["tfg/version"] == $previous.version
+                         and .spec.template.metadata.annotations["tfg/config-revision"] == $previous.configRevision
+                         and .spec.strategy.type == "Recreate"
+                         and any(.spec.template.spec.containers[0].env[]?;
+                           .name == "RabbitMq__ConsumerEnabled" and .value == "false")
+                         and .spec.replicas > 0
+                         and .status.observedGeneration >= .metadata.generation
+                         and .status.updatedReplicas == .spec.replicas
+                         and .status.readyReplicas == .spec.replicas' >/dev/null; then
+                      echo 'ERROR: retorn ràpid no disponible: el color anterior ha canviat, no està preparat o no té el consumidor desactivat. Cal revisar-lo o redesplegar la versió conservada a Nexus.' >&2
+                      exit 1
+                    fi
+
+                    ROLLBACK_DATA=$(jq -cn --arg active "$ACTIVE_COLOR" --arg target "$PREVIOUS_COLOR" \
+                      --arg version "$(jq -er '.version' <<<"$PREVIOUS_DEPLOYMENT")" \
+                      --argjson service "$ACTIVE_SERVICE" \
+                      '{activeColor: $active, targetColor: $target, targetVersion: $version,
+                        resourceVersion: $service.metadata.resourceVersion,
+                        annotations: ($service.metadata.annotations // {})}')
+                    ROLLBACK_DATA=${ROLLBACK_DATA//'%'/'%AZP25'}
+                    echo "##vso[task.setvariable variable=rollbackData]$ROLLBACK_DATA"
+                    echo "Retorn disponible: $ACTIVE_COLOR -> $PREVIOUS_COLOR; versió $(jq -r '.version' <<<"$PREVIOUS_DEPLOYMENT")"
+                  displayName: Llegir l’última activació i comprovar el desplegament anterior
+                - bash: |
+                    set -euo pipefail
+
+                    if ! ACTIVE_REPLICAS=$(jq -ser 'select(length == 1) | .[0].replicas
+                      | select(type == "number" and isfinite and . >= 1 and . <= 2147483647 and . == floor) | floor' infra/k8s/api/active-replicas.json); then
+                      echo 'ERROR: active-replicas.json ha de definir replicas com un enter entre 1 i 2147483647.' >&2
+                      exit 1
+                    fi
+
+                    PREVIOUS_COLOR=$(jq -er '.targetColor' <<<"$ROLLBACK_DATA")
+                    ACTIVE_COLOR=$(jq -er '.activeColor' <<<"$ROLLBACK_DATA")
+                    # Rebutjar canvis de selector abans d’aturar el consumidor actual.
+                    test "$(kubectl get service api-active -n tfg-app -o jsonpath='{.spec.selector.color}')" = "$ACTIVE_COLOR"
+                    HANDOVER_PHASE="desactivar el consumidor actual"
+                    trap 'echo "ERROR: retorn interromput en $HANDOVER_PHASE. Reviseu api-active i els flags dels dos colors abans de repetir; no es restaura automàticament." >&2' ERR
+                    kubectl get deployment "api-$ACTIVE_COLOR" -n tfg-app -o json | \
+                      jq -e '.spec.strategy.type == "Recreate"' >/dev/null
+                    echo "Pas del traspàs: ${HANDOVER_PHASE}. S’espera el desplegament dels pods amb el nou valor del consumidor."
+                    kubectl patch deployment "api-$ACTIVE_COLOR" -n tfg-app --type=strategic \
+                      -p '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"api","env":[{"name":"RabbitMq__ConsumerEnabled","value":"false"}]}]}}}}'
+                    kubectl rollout status deployment/"api-$ACTIVE_COLOR" -n tfg-app --timeout=240s
+                    HANDOVER_PHASE="commutar HTTP al color anterior i registrar el retorn"
+                    echo "Retornant el trànsit al color $PREVIOUS_COLOR. S’actualitzen junts el selector d’api-active i el registre tfg/activation."
+                    LAST_ACTIVATION=$(jq -c '{activeColor: .targetColor, version: .targetVersion, previous: null}' <<<"$ROLLBACK_DATA")
+                    # El selector i el registre canvien junts; resourceVersion rebutja canvis concurrents.
+                    jq --arg activation "$LAST_ACTIVATION" \
+                      '[{op: "test", path: "/metadata/resourceVersion", value: .resourceVersion},
+                        {op: "test", path: "/spec/selector/color", value: .activeColor},
+                        {op: "replace", path: "/spec/selector/color", value: .targetColor},
+                        {op: "add", path: "/metadata/annotations",
+                         value: (.annotations + {"tfg/activation": $activation})}]' <<<"$ROLLBACK_DATA" | \
+                      kubectl patch service api-active -n tfg-app --type=json --patch-file=/dev/stdin -o json | \
+                      jq -e --arg color "$PREVIOUS_COLOR" '.spec.selector.color == $color' >/dev/null
+                    HANDOVER_PHASE="habilitar el consumidor recuperat"
+                    echo "Pas del traspàs: ${HANDOVER_PHASE}. S’espera el desplegament dels pods amb el nou valor del consumidor."
+                    jq -n --argjson replicas "$ACTIVE_REPLICAS" \
+                      '{spec: {replicas: $replicas, template: {spec: {containers: [
+                        {name: "api", env: [{name: "RabbitMq__ConsumerEnabled", value: "true"}]}
+                      ]}}}}' | kubectl patch deployment "api-$PREVIOUS_COLOR" -n tfg-app --type=strategic --patch-file=/dev/stdin
+                    echo "Rèpliques desitjades del color recuperat: $ACTIVE_REPLICAS."
+                    kubectl rollout status deployment/"api-$PREVIOUS_COLOR" -n tfg-app --timeout=240s
+                    trap - ERR
+                    echo "Registre de l’última activació: $LAST_ACTIVATION"
+                  displayName: Recuperar el color anterior i registrar el retorn
+                  env:
+                    ROLLBACK_DATA: $(rollbackData)
+                - bash: |
+                    set -euo pipefail
+
+                    PREVIOUS_COLOR=$(jq -er '.targetColor' <<<"$ROLLBACK_DATA")
+                    EXPECTED_VERSION=$(jq -er '.targetVersion' <<<"$ROLLBACK_DATA")
+                    echo "Esperant la versió $EXPECTED_VERSION al color $PREVIOUS_COLOR via KrakenD..."
+                    # El canvi de selector pot trigar uns segons a propagar-se als endpoints.
+                    VERSION_DEADLINE=$((SECONDS + 60))
+                    while true; do
+                      REMAINING_SECONDS=$((VERSION_DEADLINE - SECONDS))
+                      if (( REMAINING_SECONDS <= 0 )); then
+                        echo "ERROR: no s’ha confirmat la versió $EXPECTED_VERSION al color $PREVIOUS_COLOR. El selector ja s’ha canviat; revisar l’estat abans de repetir." >&2
+                        exit 1
+                      fi
+                      REQUEST_TIMEOUT=$((REMAINING_SECONDS < 5 ? REMAINING_SECONDS : 5))
+                      if curl --fail --silent --max-time "$REQUEST_TIMEOUT" "$API_ACTIVE_URL/version" |
+                        jq -e --arg version "$EXPECTED_VERSION" --arg color "$PREVIOUS_COLOR" '.version == $version and .selectedColor == $color' >/dev/null 2>&1; then
+                        break
+                      fi
+                      REMAINING_SECONDS=$((VERSION_DEADLINE - SECONDS))
+                      if (( REMAINING_SECONDS > 0 )); then
+                        sleep "$((REMAINING_SECONDS < 2 ? REMAINING_SECONDS : 2))"
+                      fi
+                    done
+                    echo 'Comprovant liveness i readiness de la versió recuperada...'
+                    curl --fail --silent --show-error --max-time 5 "$API_ACTIVE_URL/health/live" >/dev/null
+                    curl --fail --silent --show-error --max-time 10 "$API_ACTIVE_URL/health/ready" >/dev/null
+                    PREVIEW_COLOR=$(jq -er '.activeColor' <<<"$ROLLBACK_DATA")
+                    if ! jq -n --arg color "$PREVIEW_COLOR" '{spec: {selector: {color: $color}}}' |
+                      kubectl patch service api-preview -n tfg-app --type=merge --patch-file=/dev/stdin -o name; then
+                      echo "ERROR: api-active ja apunta al nou color; no s’ha pogut actualitzar api-preview. Reviseu els selectors abans de repetir." >&2
+                      exit 1
+                    fi
+                    echo "api-preview selecciona el color $PREVIEW_COLOR."
+                    echo "Retorn finalitzat: color $PREVIOUS_COLOR, versió $EXPECTED_VERSION."
+                  displayName: Comprovar el retorn i actualitzar api-preview
+                  env:
+                    ROLLBACK_DATA: $(rollbackData)
+                    API_ACTIVE_URL: $(apiActiveUrl)

@@ -1,0 +1,71 @@
+FROM ubuntu:24.04
+
+ARG AGENT_VERSION=5.282.0
+# El mateix UID que l’usuari d’Ubuntu permet llegir els fitxers privats muntats des de la VM.
+ARG AGENT_UID=1000
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates curl git jq libicu74 \
+       libssl3t64 libkrb5-3 zlib1g unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /azp
+
+RUN curl -fL \
+      "https://download.agent.dev.azure.com/agent/${AGENT_VERSION}/vsts-agent-linux-x64-${AGENT_VERSION}.tar.gz" \
+      -o /tmp/agent.tar.gz \
+    && tar -xzf /tmp/agent.tar.gz -C /azp \
+    && rm /tmp/agent.tar.gz \
+    && useradd --non-unique --uid "${AGENT_UID}" \
+       --create-home --shell /bin/bash agent \
+    && mkdir -p /azp/_work \
+    && chown -R agent:agent /azp /home/agent
+
+COPY --chmod=755 start.sh /usr/local/bin/start-agent
+
+ENV HOME=/home/agent
+
+RUN curl -fL https://dot.net/v1/dotnet-install.sh \
+      -o /tmp/dotnet-install.sh \
+    && bash /tmp/dotnet-install.sh \
+       --version 10.0.115 \
+       --architecture x64 \
+       --install-dir /usr/share/dotnet \
+       --no-path \
+    && rm /tmp/dotnet-install.sh
+
+ENV DOTNET_ROOT=/usr/share/dotnet
+ENV PATH="/usr/share/dotnet:${PATH}"
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
+ENV DOTNET_NOLOGO=1
+
+ARG KUBECTL_VERSION=v1.36.5
+
+RUN curl -fL \
+      "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+      -o /tmp/kubectl \
+    && curl -fL \
+      "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256" \
+      -o /tmp/kubectl.sha256 \
+    && echo "$(cat /tmp/kubectl.sha256)  /tmp/kubectl" \
+       | sha256sum --check \
+    && install -m 0755 /tmp/kubectl /usr/local/bin/kubectl \
+    && rm /tmp/kubectl /tmp/kubectl.sha256
+
+RUN install -m 0755 -d /etc/apt/keyrings \
+    && curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+       -o /etc/apt/keyrings/docker.asc \
+    && chmod a+r /etc/apt/keyrings/docker.asc \
+    && printf '%s\n' \
+       'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable' \
+       > /etc/apt/sources.list.d/docker.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+       docker-ce-cli=5:29.9.2-1~ubuntu.24.04~noble \
+       docker-buildx-plugin=0.38.1-1~ubuntu.24.04~noble \
+    && rm -rf /var/lib/apt/lists/*
+
+USER agent
+
+ENTRYPOINT ["/usr/local/bin/start-agent"]

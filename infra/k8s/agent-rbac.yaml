@@ -1,0 +1,60 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tfg-app
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: api-deployer
+  namespace: tfg-app
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch"]
+
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["api-blue", "api-green"]
+    verbs: ["patch", "update"]
+
+  - apiGroups: [""]
+    resources: ["services", "pods", "endpoints", "events"]
+    verbs: ["get", "list", "watch"]
+
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: ["api-active", "api-preview"]
+    verbs: ["patch", "update"]
+
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+
+  # L’operador crea els Secrets; la pipeline només actualitza el del color candidat.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["api-blue-settings", "api-green-settings"]
+    verbs: ["patch"]
+
+  - apiGroups: [""]
+    resources: ["pods/portforward"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: api-deployer
+  namespace: tfg-app
+subjects:
+  - kind: User
+    name: tfg-api-deployer
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: api-deployer
+  apiGroup: rbac.authorization.k8s.io

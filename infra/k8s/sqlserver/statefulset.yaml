@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sqlserver
+spec:
+  serviceName: sqlserver-headless
+  replicas: 1
+  revisionHistoryLimit: 1
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: sqlserver
+  template:
+    metadata:
+      labels:
+        app: sqlserver
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: sqlserver
+          image: 172.28.60.10:8083/mssql/server:2025-latest
+          imagePullPolicy: Always
+          securityContext:
+            # Excepció local per les denegacions de senyals durant l’arrencada de SQLPAL.
+            appArmorProfile:
+              type: Unconfined
+          env:
+            - name: ACCEPT_EULA
+              value: "Y"
+            - name: MSSQL_PID
+              value: EnterpriseDeveloper
+            - name: MSSQL_MEMORY_LIMIT_MB
+              value: "2048"
+            - name: MSSQL_SA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sqlserver-credentials
+                  key: MSSQL_SA_PASSWORD
+          ports:
+            - name: tds
+              containerPort: 1433
+          resources:
+            requests:
+              cpu: 500m
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 3Gi
+          # Les sondes TCP comproven que el port TDS accepta connexions.
+          startupProbe:
+            tcpSocket:
+              port: tds
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: tds
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /var/opt/mssql
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sqlserver-data
