@@ -1,0 +1,205 @@
+{
+  "$schema": "https://www.krakend.io/schema/v3.0/krakend.json",
+  "version": 4,
+  "name": "tfg-banking-gateway",
+  "host": [
+    "http://api-active.tfg-app.svc.cluster.local:8080"
+  ],
+  "port": 8080,
+  "timeout": "8s",
+  "disable_keep_alives": true,
+  "read_timeout": "10s",
+  "write_timeout": "10s",
+  "idle_timeout": "60s",
+  "max_shutdown_wait_time": "10s",
+  "extra_config": {
+    "router": {
+      "disable_health": false,
+      "logger_skip_paths": [
+        "/__health"
+      ],
+      "disable_redirect_fixed_path": true,
+      "disable_redirect_trailing_slash": true
+    },
+    "telemetry/logging": {
+      "level": "INFO",
+      "prefix": "[KRAKEND]",
+      "stdout": true,
+      "syslog": false
+    }
+  },
+  "endpoints": [
+    {
+      "endpoint": "/version",
+      "method": "GET",
+      "output_encoding": "json",
+      "backend": [
+        {
+          "url_pattern": "/version",
+          "method": "GET",
+          "encoding": "json",
+          "allow": [
+            "version"
+          ]
+        },
+        {
+          "host": [
+            "https://kubernetes.default.svc"
+          ],
+          "url_pattern": "/api/v1/namespaces/tfg-app/services/api-active",
+          "method": "GET",
+          "encoding": "json",
+          "target": "spec.selector",
+          "allow": [
+            "color"
+          ],
+          "mapping": {
+            "color": "selectedColor"
+          },
+          "extra_config": {
+            "modifier/lua-backend": {
+              "allow_open_libs": true,
+              "pre": "local f = io.open('/var/run/secrets/kubernetes.io/serviceaccount/token', 'r'); if not f then custom_error('Credencial Kubernetes no disponible', 503) end; local token = f:read('*a'); f:close(); request.load():headers('Authorization', 'Bearer '..token)"
+            }
+          }
+        }
+      ],
+      "extra_config": {
+        "proxy": {
+          "strategy": "sequential"
+        }
+      }
+    },
+    {
+      "endpoint": "/health/live",
+      "method": "GET",
+      "output_encoding": "no-op",
+      "backend": [
+        {
+          "url_pattern": "/health/live",
+          "method": "GET",
+          "encoding": "no-op"
+        }
+      ]
+    },
+    {
+      "endpoint": "/health/ready",
+      "method": "GET",
+      "output_encoding": "no-op",
+      "backend": [
+        {
+          "url_pattern": "/health/ready",
+          "method": "GET",
+          "encoding": "no-op"
+        }
+      ]
+    },
+    {
+      "endpoint": "/health/dependencies",
+      "method": "GET",
+      "output_encoding": "no-op",
+      "backend": [
+        {
+          "url_pattern": "/health/dependencies",
+          "method": "GET",
+          "encoding": "no-op"
+        }
+      ]
+    },
+    {
+      "endpoint": "/api/products",
+      "method": "GET",
+      "output_encoding": "no-op",
+      "input_headers": [
+        "Content-Type",
+        "traceparent",
+        "tracestate",
+        "X-Correlation-ID"
+      ],
+      "backend": [
+        {
+          "url_pattern": "/api/products",
+          "method": "GET",
+          "encoding": "no-op"
+        }
+      ]
+    },
+    {
+      "endpoint": "/api/products",
+      "method": "POST",
+      "output_encoding": "no-op",
+      "input_headers": [
+        "Content-Type",
+        "traceparent",
+        "tracestate",
+        "X-Correlation-ID"
+      ],
+      "backend": [
+        {
+          "url_pattern": "/api/products",
+          "method": "POST",
+          "encoding": "no-op"
+        }
+      ]
+    },
+    {
+      "endpoint": "/api/products/{id}",
+      "method": "GET",
+      "output_encoding": "no-op",
+      "input_headers": [
+        "Content-Type",
+        "traceparent",
+        "tracestate",
+        "X-Correlation-ID"
+      ],
+      "backend": [
+        {
+          "url_pattern": "/api/products/{id}",
+          "method": "GET",
+          "encoding": "no-op"
+        }
+      ]
+    },
+    {
+      "endpoint": "/api/products/{id}",
+      "method": "PUT",
+      "output_encoding": "no-op",
+      "input_headers": [
+        "Content-Type",
+        "traceparent",
+        "tracestate",
+        "X-Correlation-ID"
+      ],
+      "backend": [
+        {
+          "url_pattern": "/api/products/{id}",
+          "method": "PUT",
+          "encoding": "no-op"
+        }
+      ]
+    },
+    {
+      "endpoint": "/api/products/{id}/information-requests",
+      "method": "POST",
+      "output_encoding": "no-op",
+      "input_headers": [
+        "Content-Type",
+        "traceparent",
+        "tracestate",
+        "X-Correlation-ID"
+      ],
+      "backend": [
+        {
+          "url_pattern": "/api/products/{id}/information-requests",
+          "method": "POST",
+          "encoding": "no-op"
+        }
+      ]
+    }
+  ],
+  "client_tls": {
+    "ca_certs": [
+      "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    ]
+  }
+}

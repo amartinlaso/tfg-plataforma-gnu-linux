@@ -1,0 +1,30 @@
+name: tfg-nexus
+
+services:
+  nexus:
+    image: sonatype/nexus3:3.98.0
+    platform: linux/amd64
+    restart: unless-stopped
+    stop_grace_period: 120s
+    # Perfil de referència del laboratori per al límit del contenidor i la memòria de la JVM.
+    mem_limit: 6g
+    environment:
+      INSTALL4J_ADD_VM_PARAMS: >-
+        -Xms2703m -Xmx2703m -XX:MaxDirectMemorySize=2703m
+        -Djava.util.prefs.userRoot=/nexus-data/javaprefs
+    # Els connectors es publiquen a la IP privada de la VM.
+    ports:
+      - "172.28.60.10:8081:8081"
+      - "172.28.60.10:8082:8082"
+      - "172.28.60.10:8083:8083"
+    volumes:
+      - type: bind
+        source: /srv/tfg/nexus-data
+        target: /nexus-data
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

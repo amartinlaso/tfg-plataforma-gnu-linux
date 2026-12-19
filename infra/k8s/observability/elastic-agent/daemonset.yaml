@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: elastic-agent
+  labels:
+    app: elastic-agent
+spec:
+  revisionHistoryLimit: 1
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      # Evita dues instàncies alhora escrivint al mateix volum de posicions de lectura.
+      maxSurge: 0
+  selector:
+    matchLabels:
+      app: elastic-agent
+  template:
+    metadata:
+      labels:
+        app: elastic-agent
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        kubernetes.io/os: linux
+      containers:
+        - name: elastic-agent
+          image: 172.28.60.10:8083/elastic-agent/elastic-agent:9.4.8
+          command:
+            - /usr/share/elastic-agent/elastic-agent
+          args:
+            - otel
+            - --config=/etc/elastic-agent/otel.yml
+          # Root permet llegir els logs CRI i Nexus del host; no es munta el socket Docker.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+          env:
+            - name: GOMEMLIMIT
+              value: 512MiB
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: otlp-http
+              containerPort: 4318
+            - name: health
+              containerPort: 13133
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+          startupProbe:
+            httpGet:
+              path: /
+              port: health
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+            periodSeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /etc/elastic-agent
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/elastic-agent/otel
+            - name: pod-logs
+              mountPath: /var/log/pods
+              readOnly: true
+            - name: nexus-logs
+              mountPath: /var/log/nexus
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: elastic-agent-config
+        - name: state
+          persistentVolumeClaim:
+            claimName: elastic-agent-state
+        - name: pod-logs
+          hostPath:
+            path: /var/log/pods
+            type: Directory
+        - name: nexus-logs
+          hostPath:
+            path: /srv/tfg/nexus-data/log
+            type: Directory

@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sqlserver-headless
+spec:
+  # Dona identitat de xarxa al StatefulSet. L’API es connecta al Service sqlserver.
+  clusterIP: None
+  selector:
+    app: sqlserver
+  ports:
+    - name: tds
+      port: 1433
+      targetPort: tds

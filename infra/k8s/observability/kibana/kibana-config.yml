@@ -1,0 +1,6 @@
+server.name: tfg-kibana
+server.host: 0.0.0.0
+elasticsearch.hosts:
+  - http://elasticsearch.tfg-observability.svc.cluster.local:9200
+telemetry.enabled: false
+telemetry.optIn: false

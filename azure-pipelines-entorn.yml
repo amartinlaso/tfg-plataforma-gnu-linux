@@ -1,0 +1,27 @@
+trigger: none
+
+pool:
+  name: TFG-Linux
+  demands:
+    - Agent.Name -equals tfg-linux-01
+
+steps:
+  - checkout: self
+    clean: true
+    persistCredentials: false
+
+  - bash: |
+      set -euo pipefail
+      git --version
+      dotnet --version
+      docker version
+      docker buildx version
+      kubectl version --client
+    displayName: "Comprovar les eines de l'agent"
+
+  - bash: |
+      set -euo pipefail
+      kubectl get pods -n tfg-app
+      kubectl auth can-i patch deployment/api-blue -n tfg-app
+      kubectl auth can-i patch service/api-active -n tfg-app
+    displayName: "Comprovar l'accés a Kubernetes"
